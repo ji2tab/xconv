@@ -12,6 +12,10 @@ qso_xc_free(t);
 ```
 関数の形は参照実装と同じ。CLI は `qso_xcframe <2450to2400|2400to2450> in.ambe out.ambe [-nosmooth] [-dump N] [名前=値 ...]`。ビルドは `./build_qso_xc.sh`(g++/gcc だけ)。テストは `test/qso_xc_test.cpp`。
 
+## XLX(xlxd 2.7.x)で使う
+
+稼働中の xlxd 2.7.x にこの変換を組み込むスクリプトは [`xlxd-ambed/`](xlxd-ambed/README.md)([English](xlxd-ambed/README.en.md))にある。導入前に、冒頭の注意事項を読むこと。
+
 ## 仕組み
 1. **源**: FEC → `mbe_decodeAmbe2400Parms`(AMBE(2400))/ `mbe_decodeAmbe2450Parms`(AMBE+2(2450))。合成はしない。繰り返し・ミュート・リセットの規則は通常の復号と同じ。
 2. **橋渡し**(参照実装と同じ考え方): f0 は変換先の最も近いピッチ符号(範囲外は端に固定)、L はその符号の倍音数。振幅は「復号器の出力に等価な振幅」で対数補間。V/UV は最も近い倍音から写し、エネルギー重みで最も近い符号帳の行を選ぶ。

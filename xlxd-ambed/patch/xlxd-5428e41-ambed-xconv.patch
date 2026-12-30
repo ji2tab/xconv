@@ -1,0 +1,880 @@
+diff --git a/ambed/build_libqso_xc.sh b/ambed/build_libqso_xc.sh
+new file mode 100755
+index 0000000..5ec0af7
+--- /dev/null
++++ b/ambed/build_libqso_xc.sh
+@@ -0,0 +1,17 @@
++#!/bin/sh
++# libqso_xc.so from a ji2tab/xconv tree. Only qso_xc_* is exported: xconv and
++# ambed/imbe define over 100 symbols with the same names (imbe_vocoder, Overflow, ...).
++# usage: ./build_libqso_xc.sh <xconv dir> <outdir>      (CXX, CC, EXTRA_CFLAGS)
++set -e
++X=$(cd "$1" && pwd); OUT=$(cd "$2" && pwd)
++D=$X/third_party/dv_codecs/DroidStar; T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
++CXX=${CXX:-g++}; CC=${CC:-gcc}; I="-I$D -I$D/mbe -I$D/imbe_vocoder -I$X/src"
++F="-O2 -fPIC -w $EXTRA_CFLAGS"
++for f in "$D"/imbe_vocoder/*.cc "$D"/mbe/mbevocoder.cpp "$X"/src/qso_xc.cpp; do
++    $CXX -std=c++17 $F $I -c "$f" -o "$T/$(basename "$f").o"
++done
++for f in ambe3600x2400 ambe3600x2450 ecc mbelib; do
++    $CC $F -I"$D/mbe" -c "$D/mbe/$f.c" -o "$T/$f.o"
++done
++printf '{ global: qso_xc_*; local: *; };\n' > "$T/qso_xc.map"
++$CXX -shared "$T"/*.o -Wl,--version-script="$T/qso_xc.map" -Wl,-Bsymbolic -Wl,-z,defs -lm -o "$OUT/libqso_xc.so"
+diff --git a/ambed/cconfig.cpp b/ambed/cconfig.cpp
+index 950344e..3f8b40b 100644
+--- a/ambed/cconfig.cpp
++++ b/ambed/cconfig.cpp
+@@ -69,6 +69,12 @@ static const SConfigKey g_ConfigKeys[] =
+     { "USE_BANDPASSFILTER",     USE_BANDPASSFILTER,   0.0f,  1.0f, true },
+     { "STREAM_ACTIVITY_TIMEOUT", STREAM_ACTIVITY_TIMEOUT, 1.0f, 60.0f, true },
+     { "TUNING_LOG",             TUNING_LOG,           0.0f,  1.0f, true },
++#ifdef XCONV
++    { "XCONV_DSTAR_INPUT",      0.0f,                 0.0f,  1.0f, true },
++    { "XCONV_CHANNELS",         6.0f,                 1.0f, 16.0f, true },
++    { "XCONV_DMR_TO_DSTAR_DB",  0.0f,               -20.0f, 20.0f, false },
++    { "XCONV_DSTAR_TO_DMR_DB",  0.0f,               -20.0f, 20.0f, false },
++#endif
+ };
+ 
+ static const SConfigKey *FindKey(const std::string &name)
+@@ -302,6 +308,12 @@ CTuning CConfig::GetTuning(void) const
+     tuning.bUseFilter = (m_Values.at("USE_BANDPASSFILTER") != 0.0f);
+     tuning.iStreamTimeout = (int)m_Values.at("STREAM_ACTIVITY_TIMEOUT");
+     tuning.bTuningLog = (m_Values.at("TUNING_LOG") != 0.0f);
++#ifdef XCONV
++    tuning.bXconvDstarInput = (m_Values.at("XCONV_DSTAR_INPUT") != 0.0f);
++    tuning.iXconvChannels = (int)m_Values.at("XCONV_CHANNELS");
++    tuning.fXconvDmrToDstar = m_Values.at("XCONV_DMR_TO_DSTAR_DB");
++    tuning.fXconvDstarToDmr = m_Values.at("XCONV_DSTAR_TO_DMR_DB");
++#endif
+ 
+     return tuning;
+ }
+diff --git a/ambed/cconfig.h b/ambed/cconfig.h
+index 1e31dd4..d88d074 100644
+--- a/ambed/cconfig.h
++++ b/ambed/cconfig.h
+@@ -49,6 +49,12 @@ struct CTuning
+     bool    bUseFilter;
+     int     iStreamTimeout;             // in seconds
+     bool    bTuningLog;
++#ifdef XCONV
++    bool    bXconvDstarInput;           // false: D-Star input is answered with silence
++    int     iXconvChannels;             // per direction
++    float   fXconvDmrToDstar;           // in dB, + is louder
++    float   fXconvDstarToDmr;           // in dB, + is louder
++#endif
+ };
+ 
+ ////////////////////////////////////////////////////////////////////////////////////////
+diff --git a/ambed/cstream.cpp b/ambed/cstream.cpp
+index a3fc5f6..f319598 100644
+--- a/ambed/cstream.cpp
++++ b/ambed/cstream.cpp
+@@ -134,6 +134,19 @@ bool CStream::Init(uint16 uiPort)
+     ok = m_Socket.Open(g_AmbeServer.GetListenIp(), uiPort);
+     if ( ok )
+     {
++#ifdef XCONV
++        // M17 and P25 input: accepted and answered with silence, no channel needed
++        if (m_uiCodecIn == CODEC_CODEC2 || m_uiCodecIn == CODEC_IMBE)
++        {
++            m_uiPort = uiPort;
++            m_LastActivity.Now();
++            m_iTotalPackets = 0;
++            m_iLostPackets = 0;
++            std::cout << "XCONV: M17/P25 input is not supported, sending silence" << std::endl;
++            m_pThread = new std::thread(CStream::Thread, this);
++        }
++        else
++#endif
+         // Codec2 input mode: need two encoder channels + software decoder + software IMBE encoder
+         if (m_uiCodecIn == CODEC_CODEC2)
+         {
+@@ -238,6 +251,7 @@ bool CStream::Init(uint16 uiPort)
+                 // store port
+                 m_uiPort = uiPort;
+ 
++#ifndef XCONV
+                 // Enable Codec2 encoding if second output is Codec2
+                 if (m_uiCodecOut2 == CODEC_CODEC2)
+                 {
+@@ -251,6 +265,7 @@ bool CStream::Init(uint16 uiPort)
+                     m_VocodecChannel->EnableImbe(true);
+                     std::cout << "IMBE software encoding enabled for stream" << std::endl;
+                 }
++#endif
+ 
+                 // start thread
+                 m_pThread = new std::thread(CStream::Thread, this);
+@@ -509,6 +524,17 @@ void CStream::Thread(CStream *This)
+ 
+ void CStream::Task(void)
+ {
++#ifdef XCONV
++    if (m_uiCodecIn == CODEC_CODEC2 || m_uiCodecIn == CODEC_IMBE)
++    {
++        TaskXconvSilent();
++    }
++    else
++    {
++        TaskXconv();
++    }
++    return;
++#endif
+     // Route to appropriate task handler based on input codec
+     if (m_uiCodecIn == CODEC_CODEC2)
+     {
+diff --git a/ambed/cstream.h b/ambed/cstream.h
+index f34424d..a5801d1 100644
+--- a/ambed/cstream.h
++++ b/ambed/cstream.h
+@@ -83,6 +83,11 @@ protected:
+     // IMBE input handling
+     void TaskImbeInput(void);
+ 
++#ifdef XCONV
++    void TaskXconv(void);
++    void TaskXconvSilent(void);
++#endif
++
+     // Codec2 and IMBE input: PCM to the hardware encoders
+     void PushEncoderPcm(CVocodecChannel *, uint8 uiCodecOut, const uint8 *pcmBytes);
+ 
+diff --git a/ambed/cstream_xconv.cpp b/ambed/cstream_xconv.cpp
+new file mode 100644
+index 0000000..e420bec
+--- /dev/null
++++ b/ambed/cstream_xconv.cpp
+@@ -0,0 +1,102 @@
++//
++//  cstream_xconv.cpp
++//  ambed
++//
++//  XCONV build (make XCONV=1): AMBE+ <-> AMBE2+ frame conversion in software
++//  (ji2tab/xconv, qso_xc), no PCM and no hardware vocoder.
++//
++//  This file is part of ambed, GNU General Public License v3 or later.
++//
++
++#include <cstring>
++#include "main.h"
++#include "ctimepoint.h"
++#include "cambeserver.h"
++#include "cstream.h"
++#include "cxconvinterface.h"
++
++// one output slot of a response: codec id, then its silence frame
++static void AppendSilence(CBuffer *buffer, uint8 codec)
++{
++    const uint8 *frame = NULL;
++    int size = 0;
++    switch ( codec )
++    {
++        case CODEC_AMBEPLUS:    frame = XCONV_SILENCE_AMBEPLUS;  size = AMBE_FRAME_SIZE;   break;
++        case CODEC_AMBE2PLUS:   frame = XCONV_SILENCE_AMBE2PLUS; size = AMBE_FRAME_SIZE;   break;
++        case CODEC_CODEC2:      frame = XCONV_SILENCE_CODEC2;    size = CODEC2_FRAME_SIZE; break;
++        case CODEC_IMBE:        frame = XCONV_SILENCE_IMBE;      size = IMBE_FRAME_SIZE;   break;
++        default:                return;     // CODEC_NONE: the slot is left out
++    }
++    buffer->Append(codec);
++    buffer->Append((uint8 *)frame, size);
++}
++
++// AMBE+ or AMBE2+ input: the first output is converted, Codec2 and IMBE are silence
++void CStream::TaskXconv(void)
++{
++    CBuffer     Buffer;
++    CIp         Ip;
++    uint8       uiPid;
++    uint8       Ambe[AMBE_FRAME_SIZE];
++
++    if ( m_Socket.Receive(&Buffer, &Ip, 1) != -1 )
++    {
++        if ( IsValidDvFramePacket(Buffer, &uiPid, Ambe) )
++        {
++            m_LastActivity.Now();
++            m_iTotalPackets++;
++            m_VocodecChannel->GetPacketQueueIn()->push(new CAmbePacket(uiPid, m_uiCodecIn, Ambe));
++            m_VocodecChannel->ReleasePacketQueueIn();
++        }
++    }
++
++    CPacketQueue *queue = m_VocodecChannel->GetPacketQueueOut();
++    while ( !queue->empty() )
++    {
++        CAmbePacket *packet = (CAmbePacket *)queue->front();
++        queue->pop();
++        Buffer.clear();
++        Buffer.Append((uint8)m_uiCodecOut1);
++        Buffer.Append((uint8)packet->GetPid());
++        Buffer.Append(packet->GetAmbe(), AMBE_FRAME_SIZE);
++        AppendSilence(&Buffer, m_uiCodecOut2);
++        AppendSilence(&Buffer, m_uiCodecOut3);
++        m_Socket.SendVoice(Buffer, m_Ip, m_uiPort);
++        delete packet;
++    }
++    m_VocodecChannel->ReleasePacketQueueOut();
++}
++
++// M17 or P25 input: not supported, every output is silence, no channel is used
++void CStream::TaskXconvSilent(void)
++{
++    CBuffer     Buffer;
++    CIp         Ip;
++    uint8       uiPid;
++    uint8       Data[IMBE_FRAME_SIZE];
++
++    if ( m_Socket.Receive(&Buffer, &Ip, 1) == -1 )
++    {
++        return;
++    }
++    bool valid = (m_uiCodecIn == CODEC_CODEC2) ? IsValidCodec2FramePacket(Buffer, &uiPid, Data)
++                                               : IsValidImbeFramePacket(Buffer, &uiPid, Data);
++    if ( !valid )
++    {
++        return;
++    }
++    m_LastActivity.Now();
++    m_iTotalPackets++;
++
++    // codec1, pid, frame1, then codec and frame for the others
++    CBuffer first;
++    AppendSilence(&first, m_uiCodecOut1);
++    Buffer.clear();
++    Buffer.Append((uint8)m_uiCodecOut1);
++    Buffer.Append((uint8)uiPid);
++    Buffer.Append(first.data() + 1, (int)first.size() - 1);
++    AppendSilence(&Buffer, m_uiCodecOut2);
++    AppendSilence(&Buffer, m_uiCodecOut3);
++    m_Socket.SendVoice(Buffer, m_Ip, m_uiPort);
++}
+diff --git a/ambed/cvocodecchannel.cpp b/ambed/cvocodecchannel.cpp
+index 8f078f6..b528483 100644
+--- a/ambed/cvocodecchannel.cpp
++++ b/ambed/cvocodecchannel.cpp
+@@ -108,6 +108,7 @@ bool CVocodecChannel::Open(void)
+         m_bOpen = true;
+         ok = true;
+         PurgeAllQueues();
++        m_InterfaceIn->OnChannelOpen(this);
+         {
+             // Each stream starts clean, with the current ambed.ini values
+             std::lock_guard<std::mutex> lock(m_SignalMutex);
+diff --git a/ambed/cvocodecinterface.h b/ambed/cvocodecinterface.h
+index 9043ed8..1da05c8 100644
+--- a/ambed/cvocodecinterface.h
++++ b/ambed/cvocodecinterface.h
+@@ -54,6 +54,7 @@ public:
+     void  AddChannel(CVocodecChannel *);
+     virtual CVocodecChannel *GetChannelWithChannelIn(int)       { return NULL; }
+     virtual CVocodecChannel *GetChannelWithChannelOut(int)      { return NULL; }
++    virtual void  OnChannelOpen(CVocodecChannel *)              {}
+     
+     // task
+     static void Thread(CVocodecInterface *);
+diff --git a/ambed/cvocodecs.cpp b/ambed/cvocodecs.cpp
+index a46fe70..d292d78 100644
+--- a/ambed/cvocodecs.cpp
++++ b/ambed/cvocodecs.cpp
+@@ -25,6 +25,10 @@
+ #include "main.h"
+ #include <string.h>
+ #include "cvocodecs.h"
++#ifdef XCONV
++#include "cconfig.h"
++#include "cxconvinterface.h"
++#endif
+ 
+ ////////////////////////////////////////////////////////////////////////////////////////
+ // global object
+@@ -38,7 +42,9 @@ CVocodecs::CVocodecs()
+ {
+     m_Interfaces.reserve(5);
+     m_Channels.reserve(20);
++#ifndef XCONV
+     m_FtdiDeviceDescrs.reserve(10);
++#endif
+ }
+ 
+ ////////////////////////////////////////////////////////////////////////////////////////
+@@ -68,11 +74,13 @@ CVocodecs::~CVocodecs()
+     }
+     m_MutexInterfaces.unlock();
+     
++#ifndef XCONV
+     // delete ftdi device descriptors
+     for ( int i = 0; i < m_FtdiDeviceDescrs.size(); i++ )
+     {
+         delete m_FtdiDeviceDescrs[i];
+     }
++#endif
+ }
+ 
+ ////////////////////////////////////////////////////////////////////////////////////////
+@@ -80,6 +88,15 @@ CVocodecs::~CVocodecs()
+ 
+ bool CVocodecs::Init(void)
+ {
++#ifdef XCONV
++    // software only: the FTDI devices are never looked at, let alone opened
++    int pairs = g_Config.GetTuning().iXconvChannels;
++    CXconvInterface *xconv = new CXconvInterface();
++    bool started = xconv->Init(pairs, &m_Channels);
++    m_Interfaces.push_back(xconv);
++    std::cout << "XCONV: " << pairs << " channels in each direction, software frame conversion" << std::endl;
++    return started;
++#else
+     bool ok = true;
+     int iNbCh = 0;
+     
+@@ -252,11 +269,14 @@ bool CVocodecs::Init(void)
+     }
+     // done
+     return ok;
++#endif
+ }
+ 
+ ////////////////////////////////////////////////////////////////////////////////////////
+ // initialisation helpers
+ 
++#ifndef XCONV
++
+ bool CVocodecs::DiscoverFtdiDevices(void)
+ {
+     bool ok = false;
+@@ -307,6 +327,8 @@ bool CVocodecs::DiscoverFtdiDevices(void)
+     return ok;
+ }
+ 
++#endif // XCONV
++
+ ////////////////////////////////////////////////////////////////////////////////////////
+ // manage channels
+ 
+diff --git a/ambed/cvocodecs.h b/ambed/cvocodecs.h
+index e94ba0f..e737c4b 100644
+--- a/ambed/cvocodecs.h
++++ b/ambed/cvocodecs.h
+@@ -25,7 +25,9 @@
+ #ifndef cvocodecs_h
+ #define cvocodecs_h
+ 
++#ifndef XCONV
+ #include "cftdidevicedescr.h"
++#endif
+ #include "cvocodecinterface.h"
+ #include "cvocodecchannel.h"
+ 
+@@ -57,7 +59,9 @@ public:
+ 
+ protected:
+     // initialisation helpers
++#ifndef XCONV
+     bool DiscoverFtdiDevices(void);
++#endif
+     
+     // helpers
+     bool IsEven(int i) const        { return ((i % 2) == 0); }
+@@ -73,7 +77,9 @@ protected:
+     std::vector<CVocodecChannel *>      m_Channels;
+     
+     // array of FTDI desciptors
++#ifndef XCONV
+     std::vector<CFtdiDeviceDescr *>     m_FtdiDeviceDescrs;
++#endif
+ };
+ 
+ ////////////////////////////////////////////////////////////////////////////////////////
+diff --git a/ambed/cxconvinterface.cpp b/ambed/cxconvinterface.cpp
+new file mode 100644
+index 0000000..f5cd1ba
+--- /dev/null
++++ b/ambed/cxconvinterface.cpp
+@@ -0,0 +1,160 @@
++//
++//  cxconvinterface.cpp
++//  ambed
++//
++//  XCONV build (make XCONV=1): AMBE+ <-> AMBE2+ frame conversion in software
++//  (ji2tab/xconv, qso_xc), no PCM and no hardware vocoder.
++//
++//  This file is part of ambed, GNU General Public License v3 or later.
++//
++
++#include <cstring>
++#include "main.h"
++#include "ctimepoint.h"
++#include "cambepacket.h"
++#include "cconfig.h"
++#include "cxconvinterface.h"
++
++// qso_xc's own level of AMBE2+ amplitudes relative to AMBE+ ones, in dB
++#define XCONV_BASE_LVL_DB       3.65f
++
++CXconvInterface::CXconvInterface()
++{
++}
++
++CXconvInterface::~CXconvInterface()
++{
++    // before our members go away, the base class would join too late
++    StopThread();
++    for ( Slot &slot : m_Slots )
++    {
++        qso_xc_free(slot.xc);
++    }
++}
++
++void CXconvInterface::StopThread(void)
++{
++    m_bStopThread = true;
++    if ( m_pThread != NULL )
++    {
++        m_pThread->join();
++        delete m_pThread;
++        m_pThread = NULL;
++    }
++}
++
++bool CXconvInterface::Init(int pairs, std::vector<CVocodecChannel *> *channels)
++{
++    for ( int i = 0; i < 2 * pairs; i++ )
++    {
++        bool fromDmr = (i % 2) == 0;
++        Slot slot;
++        slot.codecIn = fromDmr ? CODEC_AMBE2PLUS : CODEC_AMBEPLUS;
++        slot.codecOut = fromDmr ? CODEC_AMBEPLUS : CODEC_AMBE2PLUS;
++        slot.xc = qso_xc_init(fromDmr ? QSO_XC_2450 : QSO_XC_2400, fromDmr ? QSO_XC_2400 : QSO_XC_2450);
++        slot.convert = false;
++        if ( slot.xc == NULL )
++        {
++            return false;
++        }
++        slot.channel = new CVocodecChannel(this, 2 * i, this, 2 * i + 1);
++        m_Slots.push_back(slot);
++        AddChannel(slot.channel);
++        channels->push_back(slot.channel);
++    }
++    return CVocodecInterface::Init();
++}
++
++uint8 CXconvInterface::GetChannelCodec(int ch) const
++{
++    size_t i = (size_t)(ch / 2);
++    if ( (ch < 0) || (i >= m_Slots.size()) )
++    {
++        // during Init, before the slot is stored
++        return CODEC_NONE;
++    }
++    return (ch % 2) == 0 ? m_Slots[i].codecIn : m_Slots[i].codecOut;
++}
++
++// a fresh converter state and the current ambed.ini values
++void CXconvInterface::ResetSlot(Slot &slot)
++{
++    CTuning tuning = g_Config.GetTuning();
++    qso_xc_reset(slot.xc);
++    if ( slot.codecIn == CODEC_AMBE2PLUS )
++    {
++        // DMR -> D-Star: "lvl" raises the source, so the output gets louder
++        slot.convert = true;
++        qso_xc_set_param(slot.xc, "lvl", XCONV_BASE_LVL_DB + tuning.fXconvDmrToDstar);
++    }
++    else
++    {
++        // D-Star -> DMR: "lvl" is the target's own level, so the sign flips
++        slot.convert = tuning.bXconvDstarInput;
++        qso_xc_set_param(slot.xc, "lvl", XCONV_BASE_LVL_DB - tuning.fXconvDstarToDmr);
++    }
++}
++
++void CXconvInterface::OnChannelOpen(CVocodecChannel *channel)
++{
++    std::lock_guard<std::mutex> lock(m_Mutex);
++    for ( Slot &slot : m_Slots )
++    {
++        if ( slot.channel == channel )
++        {
++            // drop anything the previous stream's last frames left behind
++            channel->GetPacketQueueIn()->Purge();
++            channel->ReleasePacketQueueIn();
++            channel->GetPacketQueueOut()->Purge();
++            channel->ReleasePacketQueueOut();
++            ResetSlot(slot);
++        }
++    }
++}
++
++void CXconvInterface::Task(void)
++{
++    bool open = false;
++    {
++        std::lock_guard<std::mutex> lock(m_Mutex);
++        for ( Slot &slot : m_Slots )
++        {
++            if ( !slot.channel->IsOpen() )
++            {
++                continue;
++            }
++            open = true;
++            for (;;)
++            {
++                CPacketQueue *queue = slot.channel->GetPacketQueueIn();
++                CAmbePacket *in = NULL;
++                if ( !queue->empty() )
++                {
++                    in = (CAmbePacket *)queue->front();
++                    queue->pop();
++                }
++                slot.channel->ReleasePacketQueueIn();
++                if ( in == NULL )
++                {
++                    break;
++                }
++
++                uint8 ambe[AMBE_FRAME_SIZE];
++                if ( slot.convert )
++                {
++                    qso_xc_frame(slot.xc, in->GetAmbe(), ambe);
++                }
++                else
++                {
++                    ::memcpy(ambe, XCONV_SILENCE_AMBE2PLUS, AMBE_FRAME_SIZE);
++                }
++
++                CAmbePacket *out = new CAmbePacket(in->GetPid(), slot.codecOut, ambe);
++                slot.channel->GetPacketQueueOut()->push(out);
++                slot.channel->ReleasePacketQueueOut();
++                delete in;
++            }
++        }
++    }
++    CTimePoint::TaskSleepFor(open ? 1 : 10);
++}
+diff --git a/ambed/cxconvinterface.h b/ambed/cxconvinterface.h
+new file mode 100644
+index 0000000..a773844
+--- /dev/null
++++ b/ambed/cxconvinterface.h
+@@ -0,0 +1,65 @@
++//
++//  cxconvinterface.h
++//  ambed
++//
++//  XCONV build (make XCONV=1): AMBE+ <-> AMBE2+ frame conversion in software
++//  (ji2tab/xconv, qso_xc), no PCM and no hardware vocoder.
++//
++//  This file is part of ambed, GNU General Public License v3 or later.
++//
++
++#ifndef cxconvinterface_h
++#define cxconvinterface_h
++
++#include <memory>
++#include <mutex>
++#include "cvocodecinterface.h"
++#include "qso_xc.h"
++
++// silence frames, the values xlxd itself uses
++const uint8 XCONV_SILENCE_AMBEPLUS[9]  = { 0x9E,0x8D,0x32,0x88,0x26,0x1A,0x3F,0x61,0xE8 };
++const uint8 XCONV_SILENCE_AMBE2PLUS[9] = { 0xB9,0xE8,0x81,0x52,0x61,0x73,0x00,0x2A,0x6B };
++const uint8 XCONV_SILENCE_CODEC2[8]    = { 0xC0,0x00,0x6A,0x43,0x9C,0xE4,0x21,0x08 };
++const uint8 XCONV_SILENCE_IMBE[11]     = { 0x04,0x0C,0xFD,0x7B,0xFB,0x7D,0xF2,0x7B,0x3D,0x9E,0x44 };
++
++////////////////////////////////////////////////////////////////////////////////////////
++// class
++
++// Owns <pairs> channels in each direction. A channel's input and output
++// are both on this interface, numbered 2k (in) and 2k+1 (out).
++class CXconvInterface : public CVocodecInterface
++{
++public:
++    CXconvInterface();
++    virtual ~CXconvInterface();
++
++    // creates the channels, appends them to *channels, starts the thread
++    bool Init(int pairs, std::vector<CVocodecChannel *> *channels);
++
++    const char *GetName(void) const override            { return "XCONV"; }
++    const char *GetSerial(void) const override          { return "soft"; }
++    int   GetNbChannels(void) const override            { return (int)m_Slots.size(); }
++    uint8 GetChannelCodec(int) const override;
++    void  OnChannelOpen(CVocodecChannel *) override;    // stream boundary
++
++    void Task(void) override;
++
++protected:
++    struct Slot
++    {
++        CVocodecChannel *channel;
++        uint8           codecIn;
++        uint8           codecOut;
++        qso_xc          *xc;
++        bool            convert;    // false: answer with silence
++    };
++
++    void StopThread(void);
++    void ResetSlot(Slot &);
++
++    std::mutex          m_Mutex;    // slots, and a channel's pop-convert-push
++    std::vector<Slot>   m_Slots;
++};
++
++////////////////////////////////////////////////////////////////////////////////////////
++#endif /* cxconvinterface_h */
+diff --git a/ambed/makefile b/ambed/makefile
+index ca237be..50e0183 100644
+--- a/ambed/makefile
++++ b/ambed/makefile
+@@ -1,33 +1,55 @@
+-CC=g++
+-CFLAGS=-c -std=c++11 -pthread
+-LDFLAGS=-std=c++11 -pthread
+-SOURCES=$(wildcard *.cpp)
+-OBJECTS=$(SOURCES:.cpp=.o)
+-CODEC2_SOURCES=$(wildcard codec2/*.cpp)
+-CODEC2_OBJECTS=$(CODEC2_SOURCES:.cpp=.o)
+-IMBE_SOURCES=$(wildcard imbe/*.cc)
+-IMBE_OBJECTS=$(IMBE_SOURCES:.cc=.o)
+-EXECUTABLE=ambed
+-
+-all: $(SOURCES) $(EXECUTABLE)
+-
+-$(EXECUTABLE): $(OBJECTS) $(CODEC2_OBJECTS) $(IMBE_OBJECTS)
+-	$(CC) $(LDFLAGS) $(OBJECTS) $(CODEC2_OBJECTS) $(IMBE_OBJECTS) -lftd2xx -Wl,-rpath,/usr/local/lib -o $@
+-
+-.cpp.o:
+-	$(CC) $(CFLAGS) $< -o $@
+-
+-codec2/%.o: codec2/%.cpp
+-	$(CC) $(CFLAGS) $< -o $@
+-
+-imbe/%.o: imbe/%.cc
+-	$(CC) $(CFLAGS) $< -o $@
+-
+-clean:
+-	$(RM) $(EXECUTABLE) *.o codec2/*.o imbe/*.o
+-
+-install:
+-	mkdir -p /ambed
+-	cp $(EXECUTABLE) /ambed/
+-	cp ./run /ambed/
+-	test -f /ambed/ambed.ini || cp ./ambed.ini /ambed/
++CC=g++
++CFLAGS=-c -std=c++11 -pthread
++LDFLAGS=-std=c++11 -pthread
++SOURCES=$(wildcard *.cpp)
++OBJECTS=$(SOURCES:.cpp=.o)
++CODEC2_SOURCES=$(wildcard codec2/*.cpp)
++CODEC2_OBJECTS=$(CODEC2_SOURCES:.cpp=.o)
++IMBE_SOURCES=$(wildcard imbe/*.cc)
++IMBE_OBJECTS=$(IMBE_SOURCES:.cc=.o)
++EXECUTABLE=ambed
++INSTALL_DIR=/ambed
++LIBS=-lftd2xx -Wl,-rpath,/usr/local/lib
++
++# make XCONV=1 XCONV_DIR=/path/to/xconv : software AMBE+ <-> AMBE2+, no FTDI.
++# Run "make clean" when switching between the two builds.
++ifeq ($(XCONV),1)
++XCONV_DIR?=../../xconv
++SOURCES:=$(filter-out cusb3%.cpp cftdi%.cpp,$(SOURCES))
++CFLAGS+=-O2 -DXCONV -I$(XCONV_DIR)/src
++LIBS=-L. -lqso_xc -Wl,-rpath,'$$ORIGIN'
++INSTALL_DIR=/ambed-xc
++XCONV_LIB=libqso_xc.so
++else
++SOURCES:=$(filter-out cxconvinterface.cpp cstream_xconv.cpp,$(SOURCES))
++endif
++
++all: $(SOURCES) $(EXECUTABLE)
++
++$(EXECUTABLE): $(OBJECTS) $(CODEC2_OBJECTS) $(IMBE_OBJECTS) $(XCONV_LIB)
++	$(CC) $(LDFLAGS) $(OBJECTS) $(CODEC2_OBJECTS) $(IMBE_OBJECTS) $(LIBS) -o $@
++
++# the library has C sources: its C compiler is XCONV_CC, not the makefile's CC (a C++ one)
++XCONV_CC?=$(CC:g++=gcc)
++libqso_xc.so:
++	CXX="$(CC)" CC="$(XCONV_CC)" ./build_libqso_xc.sh $(XCONV_DIR) .
++
++.cpp.o:
++	$(CC) $(CFLAGS) $< -o $@
++
++codec2/%.o: codec2/%.cpp
++	$(CC) $(CFLAGS) $< -o $@
++
++imbe/%.o: imbe/%.cc
++	$(CC) $(CFLAGS) $< -o $@
++
++clean:
++	$(RM) $(EXECUTABLE) libqso_xc.so *.o codec2/*.o imbe/*.o
++
++install:
++	mkdir -p $(INSTALL_DIR)
++	cp $(EXECUTABLE) $(XCONV_LIB) $(INSTALL_DIR)/
++ifneq ($(XCONV),1)
++	cp ./run $(INSTALL_DIR)/
++endif
++	test -f $(INSTALL_DIR)/ambed.ini || cp ./$(if $(filter 1,$(XCONV)),ambed-xconv.ini,ambed.ini) $(INSTALL_DIR)/ambed.ini
+diff --git a/ambed/test/xconv_test.py b/ambed/test/xconv_test.py
+new file mode 100755
+index 0000000..9fb4167
+--- /dev/null
++++ b/ambed/test/xconv_test.py
+@@ -0,0 +1,155 @@
++#!/usr/bin/env python3
++"""XCONV build of ambed against a stand-in for xlxd, over the real UDP protocol (loopback).
++usage: test/xconv_test.py <qso_xcframe> <dmr 9-byte frames> <dstar 9-byte frames>   (from ambed/)
++env AMBED: command that starts ambed, e.g. qemu-arm-static -L /usr/arm-linux-gnueabihf ./ambed
++"""
++import os, select, socket, subprocess, sys, tempfile, time
++
++XCFRAME, DMR_FILE, DSTAR_FILE = sys.argv[1:4]
++DSTAR, DMR, CODEC2, IMBE = 1, 2, 3, 4
++SIL = {DSTAR: bytes.fromhex("9e8d3288261a3f61e8"), DMR: bytes.fromhex("b9e881526173002a6b"),
++       CODEC2: bytes.fromhex("c0006a439ce42108"), IMBE: bytes.fromhex("040cfd7bfb7df27b3d9e44")}
++PORT, CLIENT = 23100, "127.0.0.2"
++fails = 0
++
++def check(cond, text):
++    global fails
++    print(("ok   " if cond else "FAIL ") + text)
++    fails += not cond
++
++def frames(path, n=None):
++    b = open(path, "rb").read()
++    if b[:4] == b"AMBE": b = b[4:]
++    out = [b[i:i + 9] for i in range(0, len(b) - 8, 9)]
++    return out[:n] if n else out
++
++def reference(direction, data):
++    with tempfile.TemporaryDirectory() as d:
++        open(d + "/in", "wb").write(b"".join(data))
++        subprocess.run([XCFRAME, direction, d + "/in", d + "/out"], check=True, capture_output=True)
++        return frames(d + "/out")
++
++class Ambed:
++    def __init__(self, **settings):
++        ini = tempfile.NamedTemporaryFile("w", delete=False, suffix=".ini")
++        ini.write(f"LISTEN_IP=127.0.0.1\nLISTEN_PORT={PORT}\n" + "".join(f"{k}={v}\n" for k, v in settings.items()))
++        ini.close(); self.ini = ini.name
++        self.log = tempfile.NamedTemporaryFile("w+", delete=False)
++        self.p = subprocess.Popen(os.environ.get("AMBED", "stdbuf -oL ./ambed").split() + [self.ini], stdout=self.log, stderr=subprocess.STDOUT)
++        self.ctl = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); self.ctl.bind((CLIENT, 0)); self.ctl.settimeout(1)
++        for _ in range(20):
++            if self.ping(): return
++            time.sleep(0.1)
++        raise SystemExit("ambed does not answer: " + self.output())
++    def ping(self):
++        self.ctl.sendto(b"AMBEDPINGXLXTST  ", ("127.0.0.1", PORT))
++        try: return self.ctl.recv(64) == b"AMBEDPONG"
++        except OSError: return False
++    def open(self, cin, o1, o2, o3):
++        self.ctl.sendto(b"AMBEDOSXLXTST  " + bytes([cin, o1, o2, o3]), ("127.0.0.1", PORT))
++        r = self.ctl.recv(64)
++        return Stream(self, r, cin, (o1, o2, o3)) if r[:8] == b"AMBEDSTD" else r
++    def output(self):
++        return open(self.log.name).read()
++    def stop(self):
++        self.p.kill(); self.p.wait()
++
++class Stream:
++    def __init__(self, server, descr, cin, outs):
++        self.server, self.cin, self.outs = server, cin, outs
++        self.id, self.port = int.from_bytes(descr[8:10], "little"), int.from_bytes(descr[10:12], "little")
++        self.s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); self.s.bind((CLIENT, self.port))
++        self.got, self.rtt, self.sent = [], [], {}
++    def send(self, pid, payload):
++        self.sent[pid & 255] = time.monotonic()
++        self.s.sendto(bytes([self.cin, pid & 255]) + payload, ("127.0.0.1", self.port))
++    def drain(self, wait=0.0):
++        while select.select([self.s], [], [], wait)[0]:
++            r = self.s.recv(128); self.rtt.append(time.monotonic() - self.sent[r[1]]); self.got.append(r)
++    def close(self):
++        self.drain(0.3); self.s.close()
++        self.server.ctl.sendto(b"AMBEDCS" + self.id.to_bytes(2, "little"), ("127.0.0.1", PORT))
++        time.sleep(0.4)
++
++def run(streams_data, pace=0.02):
++    """streams_data: list of (stream, payloads); sends them side by side, 20 ms apart"""
++    n = max(len(d) for _, d in streams_data); t = time.monotonic()
++    for i in range(n):
++        for st, d in streams_data:
++            if i < len(d): st.send(i, d[i])
++        t += pace
++        while time.monotonic() < t:
++            for st, _ in streams_data: st.drain()
++            time.sleep(0.001)
++    for st, _ in streams_data: st.drain(0.3)
++
++def split(r, outs):
++    """response -> (pid, [frame per output]); checks the codec ids"""
++    size = {DSTAR: 9, DMR: 9, CODEC2: 8, IMBE: 11}
++    assert r[0] == outs[0]
++    res, pos = [r[2:11]], 11
++    for c in outs[1:]:
++        assert r[pos] == c, (r.hex(), pos, c)
++        res.append(r[pos + 1:pos + 1 + size[c]]); pos += 1 + size[c]
++    assert pos == len(r)
++    return r[1], res
++
++def verify(name, st, expected, length):
++    check(len(st.got) == len(expected), f"{name}: {len(st.got)}/{len(expected)} responses")
++    check({len(r) for r in st.got} == {length}, f"{name}: response length {length}")
++    parts = [split(r, st.outs) for r in st.got]
++    check([p for p, _ in parts] == [i & 255 for i in range(len(expected))], f"{name}: PIDs echoed in order")
++    check([f[0] for _, f in parts] == expected, f"{name}: first output matches")
++    check(all(f[i] == SIL[st.outs[i]] for _, f in parts for i in (1, 2)), f"{name}: other outputs are silence")
++
++dmr, dstar = frames(DMR_FILE, 600), frames(DSTAR_FILE, 600)
++ref_d2s, ref_s2d = reference("2450to2400", dmr), reference("2400to2450", dstar)
++DMR_OPEN, DSTAR_OPEN = (DMR, DSTAR, CODEC2, IMBE), (DSTAR, DMR, CODEC2, IMBE)
++
++a = Ambed(XCONV_CHANNELS=3)
++try:
++    st = a.open(*DMR_OPEN); run([(st, dmr)]); verify("DMR in", st, ref_d2s, 32); rtt = sorted(st.rtt); st.close()
++    print(f"     response time ms: median {rtt[len(rtt)//2]*1e3:.1f}  p99 {rtt[int(len(rtt)*.99)]*1e3:.1f}  max {rtt[-1]*1e3:.1f}")
++    st = a.open(*DMR_OPEN); run([(st, dmr)]); verify("second stream starts clean", st, ref_d2s, 32); st.close()
++    st = a.open(*DSTAR_OPEN); run([(st, dstar[:300])]); verify("D-Star in, default (silence)", st, [SIL[DMR]] * 300, 32); st.close()
++    for cin, outs, n, length, name in ((CODEC2, (DSTAR, DMR, IMBE), 8, 33, "M17 in"), (IMBE, (DSTAR, DMR, CODEC2), 11, 30, "P25 in")):
++        st = a.open(cin, *outs); run([(st, [bytes(range(n))] * 100)]); verify(name, st, [SIL[DSTAR]] * 100, length); st.close()
++    sts = [a.open(*DMR_OPEN) for _ in range(3)]
++    check(all(isinstance(s, Stream) for s in sts), "three streams open")
++    check(a.open(*DMR_OPEN) == b"AMBEDBUSY", "the fourth is BUSY")
++    offs = [dmr, dmr[100:], dmr[200:]]
++    run(list(zip(sts, offs)))
++    for i, s in enumerate(sts): verify(f"concurrent stream {i}", s, reference("2450to2400", offs[i]), 32)
++    for s in sts: s.close()
++    st = a.open(*DMR_OPEN); run([(st, dmr[:100])]); st.close()
++    check(a.ping(), "ambed still answers")
++    # close with frames still in flight, then reopen at once: nothing stale may appear
++    ok = True
++    for k in range(30):
++        st = a.open(*DMR_OPEN)
++        for i in range(5): st.send(i, dmr[i])
++        st.drain(0.05); ok &= [split(r, st.outs)[1][0] for r in st.got] == ref_d2s[:len(st.got)]
++        st.s.close(); a.ctl.sendto(b"AMBEDCS" + st.id.to_bytes(2, "little"), ("127.0.0.1", PORT))
++    check(ok and a.ping(), "30 quick close / reopen cycles, no stale frame")
++finally:
++    a.stop()
++check("WARNING" not in a.output() and "Error" not in a.output(), "no warnings or errors in the log")
++
++a = Ambed(XCONV_DSTAR_INPUT=1)
++try:
++    st = a.open(*DSTAR_OPEN); run([(st, dstar)]); verify("D-Star in, XCONV_DSTAR_INPUT=1", st, ref_s2d, 32); st.close()
++    both = [a.open(*DSTAR_OPEN), a.open(*DMR_OPEN)]
++    run([(both[0], dstar), (both[1], dmr)])
++    verify("both directions at once, D-Star in", both[0], ref_s2d, 32); verify("both directions at once, DMR in", both[1], ref_d2s, 32)
++    for s in both: s.close()
++finally:
++    a.stop()
++
++a = Ambed(XCONV_DMR_TO_DSTAR_DB=-6)
++try:
++    st = a.open(*DMR_OPEN); run([(st, dmr[:300])])
++    out = [split(r, st.outs)[1][0] for r in st.got]; st.close()
++    check(len(out) == 300 and out != ref_d2s[:300], "level trim changes the output")
++finally:
++    a.stop()
++print("ALL PASS" if not fails else f"{fails} FAILURES"); sys.exit(bool(fails))

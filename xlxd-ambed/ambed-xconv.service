@@ -1,0 +1,15 @@
+[Unit]
+Description=ambed, software AMBE conversion (XCONV)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+# no hardware access, so no root
+DynamicUser=yes
+ExecStart=/ambed-xc/ambed /ambed-xc/ambed.ini
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

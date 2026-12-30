@@ -1,0 +1,46 @@
+[Before you use this software]
+
+This software is research software, published solely for research and
+experiments on digital voice coding in amateur radio.
+It is not intended for operational or commercial use.
+
+1. Research purpose
+   This software is provided for research and experiments.
+   The author neither intends nor recommends its use for any other purpose.
+
+2. Patents and other rights (important)
+   Patents and other rights held by third parties may exist in AMBE-family
+   voice coding. The author grants no licence under any such right for the use
+   of this software, and does not warrant that its use infringes no rights.
+
+   When you install or use this software, you alone are responsible for
+   - investigating whether relevant patents and other rights exist, and what they cover
+   - obtaining any necessary licence from the right holders
+   - complying with the laws and regulations of the country or region of use
+
+   If a third party raises a claim of infringement, a demand, a lawsuit or any
+   other dispute arising from your installation or use, you will handle it at
+   your own responsibility and expense, and the author accepts no liability
+   whatsoever.
+
+3. At your own risk
+   All consequences of installing and using this software are your own
+   responsibility. The author is not liable for any damage or fault arising
+   from the use of this software.
+
+4. No warranty
+   This software is provided as is, with no warranty of any kind regarding
+   operation, audio quality or compatibility (GPL-3.0 sections 15 and 16).
+
+5. Effect on operation
+   Once installed, converted audio also reaches the other stations connected to
+   you and your interconnected peers. Notifying the operators of those peers in
+   advance, and stopping immediately if something goes wrong, is your
+   responsibility.
+
+6. Support
+   No individual installation support or guarantee of operation is given.
+
+Proceed only if you have read and understood all of the above, and accept that
+you install and use this software at your own responsibility, including
+responsibility regarding patents and other rights.
